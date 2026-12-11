@@ -11,6 +11,7 @@ Principle: **nothing sensitive is ever committed.** Manifests reference a Kubern
 | `n8n-encryption-key` | n8n | Generate: `openssl rand -hex 32` — **never change after first run** |
 | `telegram-bot-token` | n8n Telegram credential | @BotFather |
 | `telegram-chat-id` | n8n | Your numeric chat id |
+| `telegram-allowed-user-id` | n8n | **Numeric Telegram user id of the only person allowed to approve.** `getUpdates` shows it as `from.id`; without it every approval is rejected |
 | `linkedin-client-id` / `linkedin-client-secret` | OAuth flow | LinkedIn Developer Portal app |
 | `linkedin-access-token` | publish workflow | OAuth 2.0 3-legged, `w_organization_social` |
 | `linkedin-organization-urn` | publish workflow | `urn:li:organization:<id>` for the Marafis page |
@@ -30,6 +31,7 @@ kubectl -n social create secret generic social-secrets \
   --from-literal=n8n-encryption-key="$(openssl rand -hex 32)" \
   --from-literal=telegram-bot-token='<from BotFather>' \
   --from-literal=telegram-chat-id='<chat id>' \
+  --from-literal=telegram-allowed-user-id='<numeric user id of the approver>' \
   --from-literal=linkedin-client-id='<id>' \
   --from-literal=linkedin-client-secret='<secret>' \
   --from-literal=linkedin-access-token='<token>' \

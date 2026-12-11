@@ -82,6 +82,7 @@ kubectl -n social create secret generic social-secrets \
   --from-literal=n8n-encryption-key='<REPLACE: 64 hex chars, generate once and NEVER change>' \
   --from-literal=telegram-bot-token='<REPLACE: from @BotFather>' \
   --from-literal=telegram-chat-id='<REPLACE: numeric chat id>' \
+  --from-literal=telegram-allowed-user-id='<REPLACE: numeric Telegram user id of the approver>' \
   --from-literal=facebook-page-id='<REPLACE: page id>' \
   --from-literal=facebook-page-access-token='<REPLACE: long-lived page token>'
 ```
@@ -342,6 +343,8 @@ No DNS change is needed: `grafana.marafis.com` already resolves to `94.130.107.2
 | Workflows fail with `$env is not defined` | `N8N_BLOCK_ENV_ACCESS_IN_NODE` not applied | manifest env block |
 | Renderer returns 503 on `/render` | `sharp` missing from the image (optional dependency) | `docker run --rm <image> node -e "require('sharp')"` |
 | Drafts stuck `PENDING_APPROVAL` | Telegram credential or chat id wrong | n8n → Executions |
+| Approve button does nothing / execution fails with `unauthorized_user` | The presser is not `TELEGRAM_ALLOWED_USER_ID` | compare `from.id` in the execution data with the Secret key |
+| Execution fails with `unauthorized_chat` | Callback came from another chat (e.g. a forwarded message or a different group) | `TELEGRAM_CHAT_ID` |
 | LinkedIn draft shows `APPROVED` | guard bypassed - **stop and investigate** | `select state from social.publication where platform='linkedin'` |
 
 ---

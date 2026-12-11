@@ -224,6 +224,9 @@ test('renderer image reference is immutable', (t) => {
 const WF02 = JSON.parse(read('n8n/workflows/02-telegram-approval.json'));
 const classifyNode = WF02.nodes.find((n) => n.name === 'Classify Callback');
 const DRAFT_ID = '11111111-2222-4333-8444-555555555555';
+const CHAT = '-1001234567890';
+const USER = '123456789';
+const ENV = { TELEGRAM_CHAT_ID: CHAT, TELEGRAM_ALLOWED_USER_ID: USER };
 
 /** Runs the shipped callback classifier with stubbed n8n globals. */
 function runClassify(env, callbackQuery) {
@@ -234,43 +237,84 @@ function runClassify(env, callbackQuery) {
   return fn($, update, env, $input);
 }
 
-const approvalCallback = (chatId) => ({
-  id: 'cb-1',
-  data: 'APPROVE:' + DRAFT_ID + ':1:abcdef12',
-  message: { message_id: 10, chat: { id: chatId } },
-  from: { username: 'operator' }
-});
+function approvalCallback(chatId, userId) {
+  const cq = {
+    id: 'cb-1',
+    data: 'APPROVE:' + DRAFT_ID + ':1:abcdef12',
+    message: { message_id: 10, chat: { id: chatId } },
+    from: { username: 'operator' }
+  };
+  if (userId !== undefined) cq.from.id = userId;
+  return cq;
+}
 
-test('callback from an unauthorised chat is rejected', () => {
-  const env = { TELEGRAM_CHAT_ID: '-1001234567890' };
-  assert.throws(() => runClassify(env, approvalCallback('-999999999')),
-    /unauthorized_chat/, 'a callback from another chat must not be accepted');
-});
+function manualCallback(chatId, userId) {
+  const cq = {
+    id: 'cb-2',
+    data: 'PUBLISHED:' + DRAFT_ID,
+    message: { message_id: 11, chat: { id: chatId } },
+    from: { username: 'operator' }
+  };
+  if (userId !== undefined) cq.from.id = userId;
+  return cq;
+}
 
-test('callback fails closed when the approval chat is not configured', () => {
-  assert.throws(() => runClassify({}, approvalCallback('-1001234567890')), /unauthorized_chat/);
-  assert.throws(() => runClassify({ TELEGRAM_CHAT_ID: '' }, approvalCallback('-1001234567890')), /unauthorized_chat/);
-});
-
-test('callback from the configured chat is accepted', () => {
-  const env = { TELEGRAM_CHAT_ID: '-1001234567890' };
-  const out = runClassify(env, approvalCallback(-1001234567890)).at(0).json;
+test('authorised user in the configured chat is accepted', () => {
+  const out = runClassify(ENV, approvalCallback(-1001234567890, 123456789)).at(0).json;
   assert.equal(out.kind, 'approval');
   assert.equal(out.decision, 'APPROVE');
   assert.equal(out.draftId, DRAFT_ID);
-  assert.equal(out.chatId, '-1001234567890');
+  assert.equal(out.chatId, CHAT);
+  assert.equal(out.userId, USER);
 });
 
-test('manual-publication confirmation is also chat-bound', () => {
-  const env = { TELEGRAM_CHAT_ID: '-1001234567890' };
-  const foreign = { id: 'cb-2', data: 'PUBLISHED:' + DRAFT_ID, message: { message_id: 11, chat: { id: '-42' } }, from: { username: 'x' } };
-  assert.throws(() => runClassify(env, foreign), /unauthorized_chat/);
-  const ok = { id: 'cb-3', data: 'PUBLISHED:' + DRAFT_ID, message: { message_id: 12, chat: { id: '-1001234567890' } }, from: { username: 'operator' } };
-  assert.equal(runClassify(env, ok).at(0).json.kind, 'manual');
+test('unauthorised user in the correct group is rejected', () => {
+  assert.throws(() => runClassify(ENV, approvalCallback(-1001234567890, 999999999)),
+    /unauthorized_user/, 'a group member who is not the approver must not publish');
+  assert.throws(() => runClassify(ENV, manualCallback(-1001234567890, 999999999)),
+    /unauthorized_user/);
+});
+
+test('authorised user in the wrong chat is rejected', () => {
+  assert.throws(() => runClassify(ENV, approvalCallback(-42, 123456789)), /unauthorized_chat/);
+  assert.throws(() => runClassify(ENV, manualCallback(-42, 123456789)), /unauthorized_chat/);
+});
+
+test('missing or malformed sender id is rejected', () => {
+  assert.throws(() => runClassify(ENV, approvalCallback(-1001234567890)), /unauthorized_user/);
+  assert.throws(() => runClassify(ENV, approvalCallback(-1001234567890, '')), /unauthorized_user/);
+  assert.throws(() => runClassify(ENV, approvalCallback(-1001234567890, 'not-a-number')), /unauthorized_user/);
+  assert.throws(() => runClassify(ENV, approvalCallback(-1001234567890, null)), /unauthorized_user/);
+  const noFrom = approvalCallback(-1001234567890, 123456789);
+  delete noFrom.from;
+  assert.throws(() => runClassify(ENV, noFrom), /unauthorized_user/);
+});
+
+test('the chat and sender checks are independent', () => {
+  // wrong chat and wrong user
+  assert.throws(() => runClassify(ENV, approvalCallback(-42, 999999999)), /unauthorized_chat/);
+  // chat configured, approver not configured -> sender check rejects
+  assert.throws(() => runClassify({ TELEGRAM_CHAT_ID: CHAT }, approvalCallback(-1001234567890, 123456789)), /unauthorized_user/);
+  // approver configured, chat not configured -> chat check rejects
+  assert.throws(() => runClassify({ TELEGRAM_ALLOWED_USER_ID: USER }, approvalCallback(-1001234567890, 123456789)), /unauthorized_chat/);
+  // nothing configured -> rejects
+  assert.throws(() => runClassify({}, approvalCallback(-1001234567890, 123456789)), /unauthorized_chat/);
+});
+
+test('manual publication confirmation is authorised the same way', () => {
+  assert.equal(runClassify(ENV, manualCallback(-1001234567890, 123456789)).at(0).json.kind, 'manual');
+  assert.throws(() => runClassify(ENV, manualCallback(-1001234567890)), /unauthorized_user/);
 });
 
 test('no unused Node builtins are allowed in Code nodes', () => {
   const p = path.resolve(ROOT, '..', 'marafis-infra', 'infra', 'social', 'n8n-deployment.yaml');
   if (!fs.existsSync(p)) return;
   assert.equal(fs.readFileSync(p, 'utf8').includes('NODE_FUNCTION_ALLOW_BUILTIN'), false);
+});
+
+test('deployment injects the approver user id from the secret', (t) => {
+  const p = path.resolve(ROOT, '..', 'marafis-infra', 'infra', 'social', 'n8n-deployment.yaml');
+  if (!fs.existsSync(p)) { t.skip('marafis-infra is not checked out next to this repository'); return; }
+  const text = fs.readFileSync(p, 'utf8');
+  assert.match(text, /name: TELEGRAM_ALLOWED_USER_ID\s*\n\s*valueFrom:\s*\n\s*secretKeyRef:\s*\n\s*name: social-secrets\s*\n\s*key: telegram-allowed-user-id/);
 });
