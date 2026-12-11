@@ -1,0 +1,413 @@
+{
+  "name": "Social 03 - Publish",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "minutes",
+              "minutesInterval": 2
+            }
+          ]
+        }
+      },
+      "id": "c3000000-0000-4000-8000-000000000001",
+      "name": "Every 2 Minutes",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        -800,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "=SELECT * FROM social.claim_due_drafts(1, 24, {{ $env.LINKEDIN_AUTOPUBLISH_ENABLED === 'true' }});",
+        "options": {}
+      },
+      "id": "c3000000-0000-4000-8000-000000000002",
+      "name": "Claim Due",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        -580,
+        300
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "REPLACE_POSTGRES_CREDENTIAL_ID",
+          "name": "social-postgres"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose"
+          },
+          "conditions": [
+            {
+              "id": "c-claimed",
+              "leftValue": "={{ $json.publication_id }}",
+              "rightValue": "",
+              "operator": {
+                "type": "string",
+                "operation": "notEmpty",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "c3000000-0000-4000-8000-000000000003",
+      "name": "Claimed",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        -360,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": false,
+            "leftValue": "",
+            "typeValidation": "loose"
+          },
+          "conditions": [
+            {
+              "id": "c-linkedin",
+              "leftValue": "={{ $json.platform }}",
+              "rightValue": "linkedin",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "c3000000-0000-4000-8000-000000000004",
+      "name": "Platform LinkedIn",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        -140,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.linkedin.com/rest/posts",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $env.LINKEDIN_ACCESS_TOKEN }}"
+            },
+            {
+              "name": "LinkedIn-Version",
+              "value": "={{ $env.LINKEDIN_API_VERSION }}"
+            },
+            {
+              "name": "X-Restli-Protocol-Version",
+              "value": "2.0.0"
+            },
+            {
+              "name": "X-Restli-Idempotency-Key",
+              "value": "={{ $json.idempotency_key }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ author: $env.LINKEDIN_ORGANIZATION_URN, commentary: ($json.body + '\\n\\n' + $json.hashtags + '\\n' + $json.cta), visibility: 'PUBLIC', distribution: { feedDistribution: 'MAIN_FEED' }, lifecycleState: 'PUBLISHED', isReshareDisabledByAuthor: false }) }}",
+        "options": {
+          "timeout": 30000
+        }
+      },
+      "id": "c3000000-0000-4000-8000-000000000005",
+      "name": "LinkedIn Publish",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        80,
+        200
+      ],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://graph.facebook.com/{{ $env.FACEBOOK_GRAPH_VERSION }}/{{ $env.FACEBOOK_PAGE_ID }}/feed",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $env.FACEBOOK_PAGE_ACCESS_TOKEN }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ message: ($json.body + '\\n\\n' + $json.hashtags + '\\n' + $json.cta) }) }}",
+        "options": {
+          "timeout": 30000
+        }
+      },
+      "id": "c3000000-0000-4000-8000-000000000006",
+      "name": "Facebook Publish",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        80,
+        420
+      ],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "const claim = $('Claim Due').first().json;\nconst resp = $input.first().json || {};\nconst lit = (v) => (v === null || v === undefined) ? 'NULL' : \"'\" + String(v).replace(/'/g, \"''\") + \"'\";\n\nconst httpCode = Number(resp.httpCode || (resp.error && (resp.error.httpCode || resp.error.status)) || 0);\nconst rawMsg = resp.error ? (resp.error.message || JSON.stringify(resp.error)) : '';\nconst msg = String(rawMsg).replace(/\\s+/g, ' ').slice(0, 300);\n\nlet state;\nlet postId = null;\nlet retry = null;\nlet note = null;\n\nif (!resp.error) {\n  postId = resp.id || (resp.headers && (resp.headers['x-restli-id'] || resp.headers['X-Restli-Id'])) || null;\n  if (postId) {\n    state = 'CONFIRMED';\n  } else {\n    state = 'UNKNOWN';\n    note = 'success response without a platform id - manual verification required';\n  }\n} else if (httpCode === 401 || httpCode === 403) {\n  state = 'FAILED';\n  note = 'authentication/permission (' + httpCode + '): ' + msg;\n} else if (httpCode === 429 || httpCode >= 500) {\n  state = 'READY';\n  note = 'transient ' + httpCode + ': ' + msg;\n  const attempts = claim.attempts || 1;\n  retry = Math.min(60, attempts * attempts);\n} else if (httpCode === 0) {\n  state = 'UNKNOWN';\n  note = 'ambiguous transport failure (no HTTP status): ' + msg;\n} else {\n  state = 'FAILED';\n  note = 'rejected ' + httpCode + ': ' + msg;\n}\n\nconst sql = \"SELECT social.settle_publication('\" + claim.publication_id + \"'::uuid, '\" + state + \"', \"\n  + (postId ? lit(postId) : 'NULL') + \", NULL::jsonb, \"\n  + (note ? lit(note) : 'NULL') + \", \"\n  + (retry === null ? 'NULL' : String(retry)) + \") AS result;\";\n\nreturn [{ json: { state, note, postId, retry, sql } }];"
+      },
+      "id": "c3000000-0000-4000-8000-000000000007",
+      "name": "Classify LinkedIn",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        300,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const claim = $('Claim Due').first().json;\nconst resp = $input.first().json || {};\nconst lit = (v) => (v === null || v === undefined) ? 'NULL' : \"'\" + String(v).replace(/'/g, \"''\") + \"'\";\n\nconst httpCode = Number(resp.httpCode || (resp.error && (resp.error.httpCode || resp.error.status)) || 0);\nconst rawMsg = resp.error ? (resp.error.message || JSON.stringify(resp.error)) : '';\nconst msg = String(rawMsg).replace(/\\s+/g, ' ').slice(0, 300);\n\nlet state;\nlet postId = null;\nlet retry = null;\nlet note = null;\n\nif (!resp.error) {\n  postId = resp.id || (resp.headers && (resp.headers['x-restli-id'] || resp.headers['X-Restli-Id'])) || null;\n  if (postId) {\n    state = 'CONFIRMED';\n  } else {\n    state = 'UNKNOWN';\n    note = 'success response without a platform id - manual verification required';\n  }\n} else if (httpCode === 401 || httpCode === 403) {\n  state = 'FAILED';\n  note = 'authentication/permission (' + httpCode + '): ' + msg;\n} else if (httpCode === 429 || httpCode >= 500) {\n  state = 'READY';\n  note = 'transient ' + httpCode + ': ' + msg;\n  const attempts = claim.attempts || 1;\n  retry = Math.min(60, attempts * attempts);\n} else if (httpCode === 0) {\n  state = 'UNKNOWN';\n  note = 'ambiguous transport failure (no HTTP status): ' + msg;\n} else {\n  state = 'FAILED';\n  note = 'rejected ' + httpCode + ': ' + msg;\n}\n\nconst sql = \"SELECT social.settle_publication('\" + claim.publication_id + \"'::uuid, '\" + state + \"', \"\n  + (postId ? lit(postId) : 'NULL') + \", NULL::jsonb, \"\n  + (note ? lit(note) : 'NULL') + \", \"\n  + (retry === null ? 'NULL' : String(retry)) + \") AS result;\";\n\nreturn [{ json: { state, note, postId, retry, sql } }];"
+      },
+      "id": "c3000000-0000-4000-8000-000000000008",
+      "name": "Classify Facebook",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        300,
+        420
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "={{ $json.sql }}",
+        "options": {}
+      },
+      "id": "c3000000-0000-4000-8000-000000000009",
+      "name": "Settle LinkedIn",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        520,
+        200
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "REPLACE_POSTGRES_CREDENTIAL_ID",
+          "name": "social-postgres"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "={{ $json.sql }}",
+        "options": {}
+      },
+      "id": "c3000000-0000-4000-8000-000000000010",
+      "name": "Settle Facebook",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        520,
+        420
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "REPLACE_POSTGRES_CREDENTIAL_ID",
+          "name": "social-postgres"
+        }
+      }
+    },
+    {
+      "parameters": {},
+      "id": "c3000000-0000-4000-8000-000000000011",
+      "name": "Nothing Due",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [
+        -140,
+        520
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Second line of defence for LinkedIn.\n//\n// Gate 1 lives in SQL: claim_due_drafts() never returns a LinkedIn publication\n// unless p_linkedin_autopublish is true, and manual approvals are stored in the\n// MANUAL state which is never claimed at all.\n// Gate 2 is this node: if a LinkedIn claim ever reaches the publisher anyway, it\n// stops here instead of calling the API.\nconst claim = $('Claim Due').first().json;\nconst raw = String($env.LINKEDIN_AUTOPUBLISH_ENABLED || 'false').trim().toLowerCase();\nconst enabled = raw === 'true';\nconst platform = String(claim.platform || '').toLowerCase();\nconst allow = platform !== 'linkedin' || enabled;\n\nreturn [{ json: { allow, platform, enabled } }];"
+      },
+      "id": "c3000000-0000-4000-8000-000000000012",
+      "name": "Autopublish Guard",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -140,
+        140
+      ]
+    },
+    {
+      "parameters": {},
+      "id": "c3000000-0000-4000-8000-000000000013",
+      "name": "Manual Publication Only",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [
+        80,
+        560
+      ]
+    }
+  ],
+  "connections": {
+    "Every 2 Minutes": {
+      "main": [
+        [
+          {
+            "node": "Claim Due",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Claim Due": {
+      "main": [
+        [
+          {
+            "node": "Claimed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Claimed": {
+      "main": [
+        [
+          {
+            "node": "Platform LinkedIn",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Nothing Due",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Platform LinkedIn": {
+      "main": [
+        [
+          {
+            "node": "Autopublish Guard",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Facebook Publish",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "LinkedIn Publish": {
+      "main": [
+        [
+          {
+            "node": "Classify LinkedIn",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Facebook Publish": {
+      "main": [
+        [
+          {
+            "node": "Classify Facebook",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Classify LinkedIn": {
+      "main": [
+        [
+          {
+            "node": "Settle LinkedIn",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Classify Facebook": {
+      "main": [
+        [
+          {
+            "node": "Settle Facebook",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Autopublish Guard": {
+      "main": [
+        [
+          {
+            "node": "LinkedIn Publish",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Manual Publication Only",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "active": false,
+  "pinData": {}
+}

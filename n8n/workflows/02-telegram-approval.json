@@ -1,0 +1,400 @@
+{
+  "name": "Social 02 - Telegram Approval",
+  "nodes": [
+    {
+      "parameters": {
+        "updates": [
+          "callback_query"
+        ]
+      },
+      "id": "b2000000-0000-4000-8000-000000000001",
+      "name": "Telegram Callback",
+      "type": "n8n-nodes-base.telegramTrigger",
+      "typeVersion": 1.1,
+      "position": [
+        -820,
+        300
+      ],
+      "credentials": {
+        "telegramApi": {
+          "id": "REPLACE_TELEGRAM_CREDENTIAL_ID",
+          "name": "social-telegram"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const update = $input.first().json;\nconst cq = update.callback_query || {};\nconst data = String(cq.data || '');\nconst parts = data.split(':');\n\nconst base = {\n  callbackId: cq.id,\n  chatId: String((cq.message && cq.message.chat && cq.message.chat.id) || ''),\n  messageId: (cq.message && cq.message.message_id) || null,\n  actor: String((cq.from && (cq.from.username || cq.from.id)) || 'unknown')\n};\n\nconst UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;\n\nif (parts[0] === 'PUBLISHED') {\n  if (parts.length !== 2 || !UUID.test(parts[1])) {\n    throw new Error('malformed_manual_callback:' + data.slice(0, 40));\n  }\n  return [{ json: { ...base, kind: 'manual', publicationId: parts[1] } }];\n}\n\nif (parts.length === 4) {\n  const decision = parts[0];\n  const draftId = parts[1];\n  const version = Number(parts[2]);\n  const hash8 = parts[3];\n  if (!['APPROVE', 'REJECT'].includes(decision)) throw new Error('bad_decision:' + decision);\n  if (!UUID.test(draftId)) throw new Error('bad_draft_id');\n  if (!Number.isInteger(version) || version < 1) throw new Error('bad_version');\n  if (!/^[0-9a-f]{8}$/.test(hash8)) throw new Error('bad_hash8');\n  return [{ json: { ...base, kind: 'approval', decision, draftId, version, hash8 } }];\n}\n\nthrow new Error('malformed_callback_data:' + data.slice(0, 40));"
+      },
+      "id": "b2000000-0000-4000-8000-000000000002",
+      "name": "Classify Callback",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -600,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": false,
+            "leftValue": "",
+            "typeValidation": "loose"
+          },
+          "conditions": [
+            {
+              "id": "c-manual",
+              "leftValue": "={{ $json.kind }}",
+              "rightValue": "manual",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "b2000000-0000-4000-8000-000000000003",
+      "name": "Manual Confirmation",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        -380,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "=SELECT social.mark_manual_published('{{ $json.publicationId }}'::uuid, '{{ $json.actor }}', NULL, 'confirmed via Telegram') AS result;",
+        "options": {}
+      },
+      "id": "b2000000-0000-4000-8000-000000000004",
+      "name": "Mark Manual Published",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        -160,
+        180
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "REPLACE_POSTGRES_CREDENTIAL_ID",
+          "name": "social-postgres"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "answerCallbackQuery",
+        "callbackQueryId": "={{ $('Classify Callback').first().json.callbackId }}",
+        "additionalFields": {
+          "text": "={{ $json.result.ok ? 'Marked as published. Thank you.' : ('Could not mark as published: ' + ($json.result.reason || 'unknown')) }}"
+        }
+      },
+      "id": "b2000000-0000-4000-8000-000000000005",
+      "name": "Answer Manual",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        60,
+        180
+      ],
+      "credentials": {
+        "telegramApi": {
+          "id": "REPLACE_TELEGRAM_CREDENTIAL_ID",
+          "name": "social-telegram"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "sendMessage",
+        "chatId": "={{ $('Classify Callback').first().json.chatId }}",
+        "text": "={{ $json.result.ok ? 'LinkedIn draft recorded as published manually. Nothing was sent through the API.' : 'Manual confirmation was rejected - check the publication state.' }}",
+        "additionalFields": {}
+      },
+      "id": "b2000000-0000-4000-8000-000000000006",
+      "name": "Confirm Manual In Chat",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        280,
+        180
+      ],
+      "credentials": {
+        "telegramApi": {
+          "id": "REPLACE_TELEGRAM_CREDENTIAL_ID",
+          "name": "social-telegram"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "=SELECT social.record_approval('{{ $('Classify Callback').first().json.draftId }}'::uuid, {{ $('Classify Callback').first().json.version }}, '{{ $('Classify Callback').first().json.hash8 }}', '{{ $('Classify Callback').first().json.decision }}', '{{ $('Classify Callback').first().json.actor }}', '{{ $('Classify Callback').first().json.callbackId }}', 24, {{ $env.LINKEDIN_AUTOPUBLISH_ENABLED === 'true' }}) AS result;",
+        "options": {}
+      },
+      "id": "b2000000-0000-4000-8000-000000000007",
+      "name": "Record Approval",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        -160,
+        420
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "REPLACE_POSTGRES_CREDENTIAL_ID",
+          "name": "social-postgres"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": false,
+            "leftValue": "",
+            "typeValidation": "loose"
+          },
+          "conditions": [
+            {
+              "id": "c-ok",
+              "leftValue": "={{ $json.result.ok }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "b2000000-0000-4000-8000-000000000008",
+      "name": "Accepted",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        60,
+        420
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "answerCallbackQuery",
+        "callbackQueryId": "={{ $('Classify Callback').first().json.callbackId }}",
+        "additionalFields": {
+          "text": "={{ $json.result.decision === 'APPROVE' ? ($json.result.manual_only ? 'Approved - manual LinkedIn publication required' : 'Approved - queued for publishing') : 'Rejected - will not publish' }}"
+        }
+      },
+      "id": "b2000000-0000-4000-8000-000000000009",
+      "name": "Answer Accepted",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        280,
+        320
+      ],
+      "credentials": {
+        "telegramApi": {
+          "id": "REPLACE_TELEGRAM_CREDENTIAL_ID",
+          "name": "social-telegram"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "sendMessage",
+        "chatId": "={{ $('Classify Callback').first().json.chatId }}",
+        "text": "={{ $json.result.manual_only ? ('Approved version ' + $json.result.version + '. LinkedIn automated publishing is disabled, so it is queued for manual publication.') : ($json.result.decision === 'APPROVE' ? ('Approved version ' + $json.result.version + '. Publishing will start at the scheduled time.') : ('Rejected version ' + $json.result.version + '. Nothing will be published.')) }}",
+        "additionalFields": {}
+      },
+      "id": "b2000000-0000-4000-8000-000000000010",
+      "name": "Confirm In Chat",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        500,
+        320
+      ],
+      "credentials": {
+        "telegramApi": {
+          "id": "REPLACE_TELEGRAM_CREDENTIAL_ID",
+          "name": "social-telegram"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "answerCallbackQuery",
+        "callbackQueryId": "={{ $('Classify Callback').first().json.callbackId }}",
+        "additionalFields": {
+          "text": "={{ 'Stale approval (' + $json.result.reason + ') - this draft has changed or is no longer pending. Nothing was published.' }}"
+        }
+      },
+      "id": "b2000000-0000-4000-8000-000000000011",
+      "name": "Answer Stale",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        280,
+        540
+      ],
+      "credentials": {
+        "telegramApi": {
+          "id": "REPLACE_TELEGRAM_CREDENTIAL_ID",
+          "name": "social-telegram"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "=INSERT INTO social.audit_event (entity, entity_id, event, actor, detail) VALUES ('draft', '{{ $('Classify Callback').first().json.draftId }}'::uuid, 'approval_rejected_stale', '{{ $('Classify Callback').first().json.actor }}', jsonb_build_object('reason', '{{ $json.result.reason }}', 'callback_version', {{ $('Classify Callback').first().json.version }}, 'callback_hash8', '{{ $('Classify Callback').first().json.hash8 }}'));",
+        "options": {}
+      },
+      "id": "b2000000-0000-4000-8000-000000000012",
+      "name": "Audit Stale",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        500,
+        540
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "REPLACE_POSTGRES_CREDENTIAL_ID",
+          "name": "social-postgres"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Telegram Callback": {
+      "main": [
+        [
+          {
+            "node": "Classify Callback",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Classify Callback": {
+      "main": [
+        [
+          {
+            "node": "Manual Confirmation",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Manual Confirmation": {
+      "main": [
+        [
+          {
+            "node": "Mark Manual Published",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Record Approval",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Mark Manual Published": {
+      "main": [
+        [
+          {
+            "node": "Answer Manual",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Answer Manual": {
+      "main": [
+        [
+          {
+            "node": "Confirm Manual In Chat",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Record Approval": {
+      "main": [
+        [
+          {
+            "node": "Accepted",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Accepted": {
+      "main": [
+        [
+          {
+            "node": "Answer Accepted",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Answer Stale",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Answer Accepted": {
+      "main": [
+        [
+          {
+            "node": "Confirm In Chat",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Answer Stale": {
+      "main": [
+        [
+          {
+            "node": "Audit Stale",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "active": false,
+  "pinData": {}
+}

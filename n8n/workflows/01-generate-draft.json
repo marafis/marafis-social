@@ -1,0 +1,239 @@
+{
+  "name": "Social 01 - Generate Draft",
+  "nodes": [
+    {
+      "parameters": { "rule": { "interval": [ { "field": "days", "daysInterval": 1, "triggerAtHour": 7, "triggerAtMinute": 0 } ] } },
+      "id": "a1000000-0000-4000-8000-000000000001",
+      "name": "Daily 07:00",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [-900, 300]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT id, title, coalesce(angle, '') AS angle FROM social.topic_queue WHERE status = 'NEW' ORDER BY created_at LIMIT 1;",
+        "options": {}
+      },
+      "id": "a1000000-0000-4000-8000-000000000002",
+      "name": "Get Next Topic",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [-680, 300],
+      "credentials": { "postgres": { "id": "REPLACE_POSTGRES_CREDENTIAL_ID", "name": "social-postgres" } }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": { "caseSensitive": true, "leftValue": "", "typeValidation": "loose" },
+          "conditions": [
+            { "id": "c-topic-exists", "leftValue": "={{ $json.id }}", "rightValue": "", "operator": { "type": "string", "operation": "notEmpty", "singleValue": true } }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "a1000000-0000-4000-8000-000000000003",
+      "name": "Topic Available",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [-460, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "const topic = $input.first().json;\nconst prompt = [\n  'You are the technical voice of Marafis, a consultancy for integration and platform engineering.',\n  'Voice: direct, technical, no hype. Short sentences. Concrete detail. No emoji.',\n  'Write ONE LinkedIn post about: ' + topic.title,\n  'Angle: ' + (topic.angle || 'practical lessons from delivery work'),\n  'Rules: 90-140 words. No hashtags in the body. Start with a claim, not a greeting.',\n  'Return only the post text, no preamble.'\n].join('\\n');\nreturn [{ json: { prompt, topicId: topic.id, title: topic.title } }];"
+      },
+      "id": "a1000000-0000-4000-8000-000000000004",
+      "name": "Build Prompt",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [-240, 200]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": { "caseSensitive": false, "leftValue": "", "typeValidation": "loose" },
+          "conditions": [
+            { "id": "c-ollama-on", "leftValue": "={{ $env.OLLAMA_ENABLED }}", "rightValue": "true", "operator": { "type": "string", "operation": "equals" } }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "a1000000-0000-4000-8000-000000000005",
+      "name": "Ollama Enabled",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [-20, 200]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.OLLAMA_URL }}/api/generate",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ model: ($env.OLLAMA_MODEL || 'llama3.2:3b'), prompt: $json.prompt, stream: false, options: { temperature: 0.7, num_predict: 350 } }) }}",
+        "options": { "timeout": 120000 }
+      },
+      "id": "a1000000-0000-4000-8000-000000000006",
+      "name": "Ollama Generate",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [200, 120],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "const topic = $('Get Next Topic').first().json;\nconst upstream = $input.first().json || {};\nconst llm = typeof upstream.response === 'string' ? upstream.response.trim() : '';\nconst usable = llm.length >= 40;\n\nconst fallback = [\n  'Most integration programmes do not fail on technology.',\n  '',\n  'They fail because every team keeps its own copy of the truth. Four systems, four versions of \"customer\", and a reconciliation job nobody owns.',\n  '',\n  topic.title + '.',\n  '',\n  'The fix is unglamorous: one contract, one owner, one place where the shape of the data is defined and tested. Everything else - events, retries, dashboards - is a consequence of getting that right.',\n  '',\n  'If this matches a problem you are currently living with, the write-up is linked below.'\n].join('\\n');\n\nconst body = usable ? llm : fallback;\nconst hashtags = '#platformengineering #dataengineering #marafis';\nconst cta = 'Details: ' + ($env.BRAND_SITE_URL || 'https://marafis.com');\n\nreturn [{ json: { topicId: topic.id, title: topic.title, body: body.trim(), hashtags, cta, platform: 'linkedin', templateId: 'linkedin-landscape', source: usable ? 'ollama' : 'template' } }];"
+      },
+      "id": "a1000000-0000-4000-8000-000000000007",
+      "name": "Compose Post",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [420, 200]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.RENDERER_URL }}/render",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ template: $json.templateId, format: 'png', vars: { kicker: 'Marafis - field notes', title: $json.title, subtitle: $json.body.slice(0, 110), footer: $json.hashtags, brand: 'Marafis', siteUrl: 'marafis.com', theme: 'dark' } }) }}",
+        "options": { "timeout": 60000 }
+      },
+      "id": "a1000000-0000-4000-8000-000000000008",
+      "name": "Render Image",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [640, 200]
+    },
+    {
+      "parameters": {
+        "jsCode": "const rendered = $input.first().json;\nconst draft = $('Compose Post').first().json;\nif (!rendered || !rendered.png_base64) {\n  throw new Error('rasterizer_unavailable: PNG output is required for the Telegram preview. Build the renderer image with sharp, or do not send previews as photos.');\n}\nreturn [{\n  json: { ...draft, imageSha256: rendered.sha256, imageTemplate: draft.templateId },\n  binary: { data: { data: rendered.png_base64, mimeType: 'image/png', fileName: 'marafis-post.png' } }\n}];"
+      },
+      "id": "a1000000-0000-4000-8000-000000000009",
+      "name": "Prepare Binary",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [860, 200]
+    },
+    {
+      "parameters": {
+        "jsCode": "const d = $input.first().json;\n// Values are escaped as SQL literals here because n8n's positional query parameters\n// cannot carry commas or quotes safely (post body text contains both).\nconst q = (v) => (v === null || v === undefined) ? 'NULL' : \"'\" + String(v).replace(/'/g, \"''\") + \"'\";\nconst sql = [\n  'INSERT INTO social.draft (platform, topic_id, body, hashtags, cta, template_id, image_sha256, content_hash)',\n  'VALUES (' + [q(d.platform), q(d.topicId), q(d.body), q(d.hashtags), q(d.cta), q(d.templateId), q(d.imageSha256)].join(', ') + ', social.compute_content_hash(' + [q(d.body), q(d.hashtags), q(d.cta), q(d.imageSha256)].join(', ') + '))',\n  'RETURNING id, version, left(content_hash, 8) AS hash8;'\n].join(' ');\nreturn [{ json: { sql } }];"
+      },
+      "id": "a1000000-0000-4000-8000-000000000010",
+      "name": "Build Insert SQL",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1080, 200]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "={{ $json.sql }}",
+        "options": {}
+      },
+      "id": "a1000000-0000-4000-8000-000000000011",
+      "name": "Insert Draft",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [1300, 200],
+      "credentials": { "postgres": { "id": "REPLACE_POSTGRES_CREDENTIAL_ID", "name": "social-postgres" } }
+    },
+    {
+      "parameters": {
+        "jsCode": "const inserted = $input.first().json;\nconst draft = $('Prepare Binary').first().json;\nconst id = inserted.id;\nconst version = inserted.version;\nconst hash8 = inserted.hash8;\n\nconst cb = (decision) => decision + ':' + id + ':' + version + ':' + hash8;\nconst caption = [\n  'APPROVAL REQUIRED - ' + draft.platform,\n  '',\n  draft.body.slice(0, 600),\n  '',\n  draft.hashtags,\n  '',\n  'Ref: ' + hash8\n].join('\\n');\n\nreturn [{ json: {\n  draftId: id, version, hash8, chatId: String($env.TELEGRAM_CHAT_ID || ''), caption,\n  replyMarkup: JSON.stringify({ inline_keyboard: [[\n    { text: 'Approve', callback_data: cb('APPROVE') },\n    { text: 'Reject', callback_data: cb('REJECT') }\n  ]] })\n} }];"
+      },
+      "id": "a1000000-0000-4000-8000-000000000012",
+      "name": "Build Approval Message",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1520, 200]
+    },
+    {
+      "parameters": {
+        "operation": "sendPhoto",
+        "chatId": "={{ $json.chatId }}",
+        "binaryData": true,
+        "binaryPropertyName": "data",
+        "additionalFields": { "caption": "={{ $json.caption }}", "replyMarkup": "={{ $json.replyMarkup }}" }
+      },
+      "id": "a1000000-0000-4000-8000-000000000013",
+      "name": "Send Telegram Preview",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [1740, 200],
+      "credentials": { "telegramApi": { "id": "REPLACE_TELEGRAM_CREDENTIAL_ID", "name": "social-telegram" } }
+    },
+    {
+      "parameters": {
+        "jsCode": "const tg = $('Send Telegram Preview').first().json || {};\nconst meta = $('Build Approval Message').first().json;\nconst res = tg.result || tg;\nconst messageId = (res && res.message_id) || tg.message_id || null;\nif (!messageId) { throw new Error('telegram_message_id_missing: cannot bind approval to a message'); }\nconst chatId = String((res && res.chat && res.chat.id) || tg.chatId || meta.chatId);\nreturn [{ json: { draftId: meta.draftId, version: meta.version, hash8: meta.hash8, chatId, messageId } }];"
+      },
+      "id": "a1000000-0000-4000-8000-000000000014",
+      "name": "Normalize Telegram Result",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1960, 200]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "=UPDATE social.draft SET status = 'PENDING_APPROVAL', telegram_chat_id = '{{ $json.chatId }}', telegram_message_id = {{ $json.messageId }} WHERE id = '{{ $json.draftId }}'::uuid AND status = 'DRAFT';",
+        "options": {}
+      },
+      "id": "a1000000-0000-4000-8000-000000000015",
+      "name": "Mark Pending",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [2180, 200],
+      "credentials": { "postgres": { "id": "REPLACE_POSTGRES_CREDENTIAL_ID", "name": "social-postgres" } }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "=INSERT INTO social.audit_event (entity, entity_id, event, actor, detail) VALUES ('draft', '{{ $('Normalize Telegram Result').first().json.draftId }}'::uuid, 'preview_sent', 'system', jsonb_build_object('chat_id', '{{ $json.chatId }}', 'message_id', {{ $json.messageId }}, 'hash8', '{{ $json.hash8 }}'));",
+        "options": {}
+      },
+      "id": "a1000000-0000-4000-8000-000000000016",
+      "name": "Audit",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [2400, 200],
+      "credentials": { "postgres": { "id": "REPLACE_POSTGRES_CREDENTIAL_ID", "name": "social-postgres" } }
+    },
+    {
+      "parameters": {},
+      "id": "a1000000-0000-4000-8000-000000000017",
+      "name": "No Topic",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [-240, 420]
+    }
+  ],
+  "connections": {
+    "Daily 07:00": { "main": [[{ "node": "Get Next Topic", "type": "main", "index": 0 }]] },
+    "Get Next Topic": { "main": [[{ "node": "Topic Available", "type": "main", "index": 0 }]] },
+    "Topic Available": { "main": [
+      [{ "node": "Build Prompt", "type": "main", "index": 0 }],
+      [{ "node": "No Topic", "type": "main", "index": 0 }]
+    ] },
+    "Build Prompt": { "main": [[{ "node": "Ollama Enabled", "type": "main", "index": 0 }]] },
+    "Ollama Enabled": { "main": [
+      [{ "node": "Ollama Generate", "type": "main", "index": 0 }],
+      [{ "node": "Compose Post", "type": "main", "index": 0 }]
+    ] },
+    "Ollama Generate": { "main": [[{ "node": "Compose Post", "type": "main", "index": 0 }]] },
+    "Compose Post": { "main": [[{ "node": "Render Image", "type": "main", "index": 0 }]] },
+    "Render Image": { "main": [[{ "node": "Prepare Binary", "type": "main", "index": 0 }]] },
+    "Prepare Binary": { "main": [[{ "node": "Build Insert SQL", "type": "main", "index": 0 }]] },
+    "Build Insert SQL": { "main": [[{ "node": "Insert Draft", "type": "main", "index": 0 }]] },
+    "Insert Draft": { "main": [[{ "node": "Build Approval Message", "type": "main", "index": 0 }]] },
+    "Build Approval Message": { "main": [[{ "node": "Send Telegram Preview", "type": "main", "index": 0 }]] },
+    "Send Telegram Preview": { "main": [[{ "node": "Normalize Telegram Result", "type": "main", "index": 0 }]] },
+    "Normalize Telegram Result": { "main": [[{ "node": "Mark Pending", "type": "main", "index": 0 }]] },
+    "Mark Pending": { "main": [[{ "node": "Audit", "type": "main", "index": 0 }]] }
+  },
+  "settings": { "executionOrder": "v1" },
+  "active": false,
+  "pinData": {}
+}

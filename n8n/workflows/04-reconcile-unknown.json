@@ -1,0 +1,152 @@
+{
+  "name": "Social 04 - Reconcile Unknown",
+  "nodes": [
+    {
+      "parameters": { "rule": { "interval": [ { "field": "hours", "hoursInterval": 1 } ] } },
+      "id": "d4000000-0000-4000-8000-000000000001",
+      "name": "Hourly",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [-800, 300]
+    },
+    {
+      "parameters": { "operation": "executeQuery", "query": "SELECT social.expire_stale_drafts(24) AS expired;", "options": {} },
+      "id": "d4000000-0000-4000-8000-000000000002",
+      "name": "Expire Stale Drafts",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [-560, 140],
+      "credentials": { "postgres": { "id": "REPLACE_POSTGRES_CREDENTIAL_ID", "name": "social-postgres" } }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT p.id AS publication_id, p.platform, p.attempts, p.idempotency_key, d.body, d.hashtags, d.cta FROM social.publication p JOIN social.draft d ON d.id = p.draft_id WHERE p.state = 'UNKNOWN' AND p.last_attempt_at < now() - interval '15 minutes' ORDER BY p.last_attempt_at LIMIT 1;",
+        "options": {}
+      },
+      "id": "d4000000-0000-4000-8000-000000000003",
+      "name": "Get Unknown",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [-560, 380],
+      "credentials": { "postgres": { "id": "REPLACE_POSTGRES_CREDENTIAL_ID", "name": "social-postgres" } }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": { "caseSensitive": true, "leftValue": "", "typeValidation": "loose" },
+          "conditions": [
+            { "id": "c-found", "leftValue": "={{ $json.publication_id }}", "rightValue": "", "operator": { "type": "string", "operation": "notEmpty", "singleValue": true } }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "d4000000-0000-4000-8000-000000000004",
+      "name": "Found Unknown",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [-340, 380]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": { "caseSensitive": false, "leftValue": "", "typeValidation": "loose" },
+          "conditions": [
+            { "id": "c-fb", "leftValue": "={{ $json.platform }}", "rightValue": "facebook", "operator": { "type": "string", "operation": "equals" } }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "d4000000-0000-4000-8000-000000000005",
+      "name": "Is Facebook",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [-120, 380]
+    },
+    {
+      "parameters": {
+        "url": "=https://graph.facebook.com/{{ $env.FACEBOOK_GRAPH_VERSION }}/{{ $env.FACEBOOK_PAGE_ID }}/feed?fields=id,message,created_time&limit=15",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "Authorization", "value": "=Bearer {{ $env.FACEBOOK_PAGE_ACCESS_TOKEN }}" }
+          ]
+        },
+        "options": { "timeout": 30000 }
+      },
+      "id": "d4000000-0000-4000-8000-000000000006",
+      "name": "Facebook Lookup",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [100, 300],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": { "jsCode": "const pub = $('Get Unknown').first().json;\nconst resp = $input.first().json || {};\nconst lit = (v) => (v === null || v === undefined) ? 'NULL' : \"'\" + String(v).replace(/'/g, \"''\") + \"'\";\n\nconst needle = String(pub.body || '').slice(0, 80).trim();\nconst items = Array.isArray(resp.data) ? resp.data : [];\nconst match = items.find((item) => String(item.message || '').includes(needle));\n\nlet state;\nlet postId = null;\nlet retry = null;\nlet note = null;\n\nif (match) {\n  state = 'CONFIRMED';\n  postId = match.id;\n  note = 'reconciled from page feed';\n} else if ((pub.attempts || 0) >= 3) {\n  state = 'FAILED';\n  note = 'not present on the Page feed after 3 attempts - human review required';\n} else {\n  state = 'READY';\n  note = 'not present on the Page feed yet; retry scheduled';\n  retry = 15;\n}\n\nconst sql = \"SELECT social.settle_publication('\" + pub.publication_id + \"'::uuid, '\" + state + \"', \"\n  + (postId ? lit(postId) : 'NULL') + \", NULL::jsonb, \"\n  + (note ? lit(note) : 'NULL') + \", \"\n  + (retry === null ? 'NULL' : String(retry)) + \") AS result;\";\n\nreturn [{ json: { state, postId, retry, note, sql } }];" },
+      "id": "d4000000-0000-4000-8000-000000000007",
+      "name": "Classify Facebook",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [320, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "const pub = $('Get Unknown').first().json;\nconst attempts = pub.attempts || 0;\nconst lit = (v) => (v === null || v === undefined) ? 'NULL' : \"'\" + String(v).replace(/'/g, \"''\") + \"'\";\n\n// LinkedIn exposes no lookup-by-idempotency-key endpoint, so an ambiguous\n// result cannot be reconciled automatically. After 3 attempts it becomes a\n// human decision. It is NEVER retried automatically.\nif (attempts < 3) {\n  return [{ json: { state: 'UNKNOWN', skipped: true, sql: 'SELECT 1 AS skipped;' } }];\n}\n\nconst note = 'LinkedIn has no lookup-by-key endpoint; manual verification required before any retry';\nconst sql = \"SELECT social.settle_publication('\" + pub.publication_id + \"'::uuid, 'FAILED', NULL, NULL::jsonb, \" + lit(note) + \", NULL) AS result;\";\nreturn [{ json: { state: 'FAILED', skipped: false, note, sql } }];"
+      },
+      "id": "d4000000-0000-4000-8000-000000000008",
+      "name": "LinkedIn Manual Review",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [320, 480]
+    },
+    {
+      "parameters": { "operation": "executeQuery", "query": "={{ $json.sql }}", "options": {} },
+      "id": "d4000000-0000-4000-8000-000000000009",
+      "name": "Settle Facebook",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [540, 300],
+      "credentials": { "postgres": { "id": "REPLACE_POSTGRES_CREDENTIAL_ID", "name": "social-postgres" } }
+    },
+    {
+      "parameters": { "operation": "executeQuery", "query": "={{ $json.sql }}", "options": {} },
+      "id": "d4000000-0000-4000-8000-000000000010",
+      "name": "Settle LinkedIn",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [540, 480],
+      "credentials": { "postgres": { "id": "REPLACE_POSTGRES_CREDENTIAL_ID", "name": "social-postgres" } }
+    },
+    {
+      "parameters": {},
+      "id": "d4000000-0000-4000-8000-000000000011",
+      "name": "Nothing Unknown",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [-120, 560]
+    }
+  ],
+  "connections": {
+    "Hourly": { "main": [[
+      { "node": "Expire Stale Drafts", "type": "main", "index": 0 },
+      { "node": "Get Unknown", "type": "main", "index": 0 }
+    ]] },
+    "Get Unknown": { "main": [[{ "node": "Found Unknown", "type": "main", "index": 0 }]] },
+    "Found Unknown": { "main": [
+      [{ "node": "Is Facebook", "type": "main", "index": 0 }],
+      [{ "node": "Nothing Unknown", "type": "main", "index": 0 }]
+    ] },
+    "Is Facebook": { "main": [
+      [{ "node": "Facebook Lookup", "type": "main", "index": 0 }],
+      [{ "node": "LinkedIn Manual Review", "type": "main", "index": 0 }]
+    ] },
+    "Facebook Lookup": { "main": [[{ "node": "Classify Facebook", "type": "main", "index": 0 }]] },
+    "Classify Facebook": { "main": [[{ "node": "Settle Facebook", "type": "main", "index": 0 }]] },
+    "LinkedIn Manual Review": { "main": [[{ "node": "Settle LinkedIn", "type": "main", "index": 0 }]] }
+  },
+  "settings": { "executionOrder": "v1" },
+  "active": false,
+  "pinData": {}
+}

@@ -1,0 +1,92 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Unit tests (renderer + publishing policy)
+        run: node --test test/ services/renderer/test/
+      - name: Repository validation
+        run: node scripts/validate.mjs
+      - name: Regenerate GitOps ConfigMaps (must not fail)
+        run: |
+          node scripts/render-migrations-configmap.mjs --out /tmp/migrations-configmap.yaml
+          node scripts/render-workflows-configmap.mjs --out /tmp/workflows-configmap.yaml
+          echo "Generated OK. If workflows or migrations changed, commit the regenerated"
+          echo "ConfigMaps to marafis-infra/infra/social/ before syncing."
+
+  image:
+    needs: validate
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Pull requests build the image without pushing, so a broken Dockerfile is
+      # caught before merge.
+      - name: Build and publish renderer image
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: ./services/renderer
+          push: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+          provenance: true
+          sbom: false
+          labels: |
+            org.opencontainers.image.source=https://github.com/marafis/marafis-social
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.title=marafis-social-renderer
+          # sha-<commit> is the immutable reference that must be pinned in
+          # marafis-infra. `edge` is a convenience pointer and must never be
+          # deployed.
+          tags: |
+            ghcr.io/marafis/marafis-social-renderer:sha-${{ github.sha }}
+            ghcr.io/marafis/marafis-social-renderer:edge
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Publish image reference summary
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: |
+          {
+            echo "## Renderer image"
+            echo ""
+            echo "Immutable tag:"
+            echo ""
+            echo '```'
+            echo "ghcr.io/marafis/marafis-social-renderer:sha-${{ github.sha }}"
+            echo '```'
+            echo ""
+            echo "Digest: ${{ steps.build.outputs.digest }}"
+            echo ""
+            echo "Pin it in marafis-infra (from this repository):"
+            echo ""
+            echo '```bash'
+            echo "node scripts/pin-renderer-image.mjs --sha ${{ github.sha }}"
+            echo "# or, stronger (immutable even if the tag is re-pushed):"
+            echo "node scripts/pin-renderer-image.mjs --digest ${{ steps.build.outputs.digest }}"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
