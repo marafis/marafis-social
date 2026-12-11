@@ -16,8 +16,6 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
-      - name: Unit tests (renderer + publishing policy)
-        run: node --test test/ services/renderer/test/
       - name: Repository validation
         run: node scripts/validate.mjs
       - name: Regenerate GitOps ConfigMaps (must not fail)

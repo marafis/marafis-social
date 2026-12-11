@@ -181,12 +181,14 @@ test('deployment manifest keeps LinkedIn disabled and its credentials optional',
   }
   const text = fs.readFileSync(manifestPath, 'utf8');
   assert.match(text, /name: LINKEDIN_AUTOPUBLISH_ENABLED\s*\n\s*value: "false"/);
-  for (const key of ['linkedin-access-token', 'linkedin-organization-urn', 'linkedin-client-id', 'linkedin-client-secret']) {
+  for (const key of ['linkedin-access-token', 'linkedin-organization-urn']) {
     const at = text.indexOf('key: ' + key);
     assert.ok(at > 0, 'missing secret key ' + key);
     const window = text.slice(at, at + 200);
     assert.match(window, /optional: true/, key + ' must be optional so startup never requires LinkedIn');
   }
+  // The client id/secret are not injected at all: no workflow reads them.
+  assert.equal(text.includes('key: linkedin-client-secret'), false);
 });
 test('n8n runs a supported 2.x release, pinned by digest', (t) => {
   const p = path.resolve(ROOT, '..', 'marafis-infra', 'infra', 'social', 'n8n-deployment.yaml');
@@ -217,4 +219,58 @@ test('renderer image reference is immutable', (t) => {
   assert.match(image[1], /^ghcr\.io\/marafis\/marafis-social-renderer:(sha-[A-Za-z0-9._-]+|@sha256:[0-9a-f]{64})$/,
     'renderer must use a commit tag or a digest, got: ' + image[1]);
   assert.equal(/:latest$/.test(image[1]), false);
+});
+
+const WF02 = JSON.parse(read('n8n/workflows/02-telegram-approval.json'));
+const classifyNode = WF02.nodes.find((n) => n.name === 'Classify Callback');
+const DRAFT_ID = '11111111-2222-4333-8444-555555555555';
+
+/** Runs the shipped callback classifier with stubbed n8n globals. */
+function runClassify(env, callbackQuery) {
+  const update = { callback_query: callbackQuery };
+  const fn = new Function('$', '$json', '$env', '$input', classifyNode.parameters.jsCode);
+  const $input = { first: () => ({ json: update }) };
+  const $ = () => ({ first: () => ({ json: update }) });
+  return fn($, update, env, $input);
+}
+
+const approvalCallback = (chatId) => ({
+  id: 'cb-1',
+  data: 'APPROVE:' + DRAFT_ID + ':1:abcdef12',
+  message: { message_id: 10, chat: { id: chatId } },
+  from: { username: 'operator' }
+});
+
+test('callback from an unauthorised chat is rejected', () => {
+  const env = { TELEGRAM_CHAT_ID: '-1001234567890' };
+  assert.throws(() => runClassify(env, approvalCallback('-999999999')),
+    /unauthorized_chat/, 'a callback from another chat must not be accepted');
+});
+
+test('callback fails closed when the approval chat is not configured', () => {
+  assert.throws(() => runClassify({}, approvalCallback('-1001234567890')), /unauthorized_chat/);
+  assert.throws(() => runClassify({ TELEGRAM_CHAT_ID: '' }, approvalCallback('-1001234567890')), /unauthorized_chat/);
+});
+
+test('callback from the configured chat is accepted', () => {
+  const env = { TELEGRAM_CHAT_ID: '-1001234567890' };
+  const out = runClassify(env, approvalCallback(-1001234567890)).at(0).json;
+  assert.equal(out.kind, 'approval');
+  assert.equal(out.decision, 'APPROVE');
+  assert.equal(out.draftId, DRAFT_ID);
+  assert.equal(out.chatId, '-1001234567890');
+});
+
+test('manual-publication confirmation is also chat-bound', () => {
+  const env = { TELEGRAM_CHAT_ID: '-1001234567890' };
+  const foreign = { id: 'cb-2', data: 'PUBLISHED:' + DRAFT_ID, message: { message_id: 11, chat: { id: '-42' } }, from: { username: 'x' } };
+  assert.throws(() => runClassify(env, foreign), /unauthorized_chat/);
+  const ok = { id: 'cb-3', data: 'PUBLISHED:' + DRAFT_ID, message: { message_id: 12, chat: { id: '-1001234567890' } }, from: { username: 'operator' } };
+  assert.equal(runClassify(env, ok).at(0).json.kind, 'manual');
+});
+
+test('no unused Node builtins are allowed in Code nodes', () => {
+  const p = path.resolve(ROOT, '..', 'marafis-infra', 'infra', 'social', 'n8n-deployment.yaml');
+  if (!fs.existsSync(p)) return;
+  assert.equal(fs.readFileSync(p, 'utf8').includes('NODE_FUNCTION_ALLOW_BUILTIN'), false);
 });
